@@ -1,5 +1,6 @@
 {
   "name": "napkin",
   "version": "0.1.0",
+  "license": "MIT",
   "description": "Draw simple box-and-arrow diagrams locally. Nothing leaves your machine."
 }
