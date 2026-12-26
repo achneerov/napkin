@@ -8,6 +8,7 @@ const readline = require("readline");
 
 const DIR = process.env.NAPKIN_DIR || path.join(os.homedir(), "napkin");
 const FILE = path.join(DIR, "diagram.json");
+const VIEW = path.join(DIR, "view.json"); // where the viewer should look; absent means everything
 const URI = "ui://napkin/viewer.html";
 const MIME = "text/html;profile=mcp-app";
 // Development aid, off unless set: lets the model see a picture of what the viewer drew.
@@ -117,6 +118,28 @@ const tools = [
   },
 ];
 
+tools.push({
+  name: "zoom_view",
+  title: "Zoom view",
+  description: "Move the viewer. List node ids to zoom in on them, or none to show everything. zoom scales that: 2 is twice as close, 0.5 zooms out.",
+  inputSchema: { type: "object", properties: { nodes: { type: "array", items: text }, zoom: number } },
+  annotations: { title: "Zoom view", readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  _meta: ui,
+});
+
+function zoomView({ nodes = [], zoom = 1 }) {
+  const diagram = load();
+  for (const id of nodes) if (!diagram.nodes.some((n) => n.id === id)) throw new Error(`no such node: ${id}`);
+  if (!(zoom > 0)) throw new Error("zoom must be above 0");
+  fs.mkdirSync(DIR, { recursive: true });
+  fs.writeFileSync(VIEW, JSON.stringify({ nodes, zoom, at: Date.now() }));
+  return diagram;
+}
+
+function focus() {
+  try { return JSON.parse(fs.readFileSync(VIEW, "utf8")); } catch { return undefined; }
+}
+
 if (SNAPSHOTS)
   tools.push(
     {
@@ -144,7 +167,7 @@ function saveSnapshot({ rev, png }) {
 
 // The viewer draws after the tool call returns, so wait a little for its picture.
 async function viewDiagram() {
-  const rev = revOf(load());
+  const rev = revOf({ ...load(), focus: focus() });
   for (let i = 0; i < 40; i++) {
     if (fs.existsSync(SHOT_REV) && fs.readFileSync(SHOT_REV, "utf8") === rev)
       return { content: [{ type: "image", mimeType: "image/png", data: fs.readFileSync(SHOT).toString("base64") }] };
@@ -154,7 +177,12 @@ async function viewDiagram() {
 }
 
 function call(name, args = {}) {
-  if (name === "draw_diagram") return save({ layout: args.layout, nodes: args.nodes || [], edges: args.edges || [], groups: args.groups });
+  if (name === "draw_diagram") {
+    const diagram = save({ layout: args.layout, nodes: args.nodes || [], edges: args.edges || [], groups: args.groups });
+    fs.rmSync(VIEW, { force: true });
+    return diagram;
+  }
+  if (name === "zoom_view") return zoomView(args);
   if (name === "get_diagram") return load();
   throw new Error(`unknown tool: ${name}`);
 }
@@ -164,7 +192,7 @@ async function handle(method, params = {}) {
     return {
       protocolVersion: params.protocolVersion || "2025-06-18",
       capabilities: { tools: {}, resources: {} },
-      serverInfo: { name: "napkin", version: "0.2.0" },
+      serverInfo: { name: "napkin", version: "0.3.0" },
     };
   if (method === "ping") return {};
   if (method === "tools/list") return { tools };
@@ -176,8 +204,9 @@ async function handle(method, params = {}) {
       if (SNAPSHOTS && params.name === "view_diagram") return await viewDiagram();
       if (SNAPSHOTS && params.name === "save_snapshot") return saveSnapshot(params.arguments);
       const diagram = call(params.name, params.arguments);
-      const extra = SNAPSHOTS ? { snapshot: revOf(diagram) } : {};
-      return { content: [{ type: "text", text: JSON.stringify(diagram) }], structuredContent: { ...diagram, ...extra } };
+      const state = { ...diagram, focus: focus() };
+      if (SNAPSHOTS) state.snapshot = revOf(state);
+      return { content: [{ type: "text", text: JSON.stringify(diagram) }], structuredContent: state };
     } catch (err) {
       return { content: [{ type: "text", text: err.message }], isError: true };
     }

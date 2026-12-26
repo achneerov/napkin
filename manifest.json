@@ -1,7 +1,7 @@
 {
   "manifest_version": "0.3",
   "name": "napkin",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Chat your way to diagrams. Everything stays on your computer.",
   "author": { "name": "achneerov" },
   "license": "MIT",
@@ -12,6 +12,7 @@
   },
   "tools": [
     { "name": "draw_diagram", "description": "Draw or change the diagram" },
-    { "name": "get_diagram", "description": "Read the diagram" }
+    { "name": "get_diagram", "description": "Read the diagram" },
+    { "name": "zoom_view", "description": "Zoom the viewer" }
   ]
 }
