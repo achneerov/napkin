@@ -15,7 +15,7 @@
 <body>
 <div id="wrap">
   <svg id="svg" xmlns="http://www.w3.org/2000/svg"></svg>
-  <div id="bar"><button data-z="1.25" title="Zoom in">+</button><button data-z="0.8" title="Zoom out">−</button><button data-z="fit" title="Fit">Fit</button></div>
+  <div id="bar"><button id="side" hidden>Open in side panel</button><button data-z="1.25" title="Zoom in">+</button><button data-z="0.8" title="Zoom out">−</button><button data-z="fit" title="Fit">Fit</button></div>
 </div>
 <script>
 'use strict';
@@ -31,6 +31,7 @@ const THEMES = {
 let theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 let state = null; // {diagram, rev, focus, snapshots}
 let view = null;  // viewBox {x, y, w, h}
+let mode = 'inline'; // how the host is showing us
 let bounds = null, boxes = new Map(), userMoved = false;
 
 // ---------- svg helpers ----------
@@ -503,10 +504,11 @@ function fit() {
 
 function resize() {
   const width = document.documentElement.clientWidth || 600;
-  const height = Math.round(Math.max(220, Math.min(600, bounds.h * Math.min(1, width / bounds.w))));
-  document.getElementById('wrap').style.height = `${height}px`;
+  // Opened out of the chat we fill the space; inline we are only as tall as the drawing.
+  const height = mode === 'inline' ? Math.round(Math.max(220, Math.min(600, bounds.h * Math.min(1, width / bounds.w)))) : innerHeight;
+  document.getElementById('wrap').style.height = mode === 'inline' ? `${height}px` : '100vh';
   if (!userMoved) fit();
-  notify('ui/notifications/size-changed', { height });
+  if (mode === 'inline') notify('ui/notifications/size-changed', { height });
 }
 
 function zoom(factor, cx, cy) {
@@ -563,6 +565,23 @@ function setTheme(t) {
   if (state) render();
 }
 
+// Only hosts that list another display mode get the button.
+let otherMode = null;
+const side = document.getElementById('side');
+function setHost(c) {
+  if (!c) return;
+  setTheme(c.theme);
+  if (c.availableDisplayModes) otherMode = ['pip', 'fullscreen'].find((m) => c.availableDisplayModes.includes(m));
+  if (c.displayMode) mode = c.displayMode;
+  side.hidden = !otherMode;
+  side.textContent = mode === 'inline' ? (otherMode === 'pip' ? 'Open in side panel' : 'Expand') : 'Back to chat';
+  if (state && c.displayMode) { userMoved = false; resize(); }
+}
+side.addEventListener('click', async () => {
+  const r = await request('ui/request-display-mode', { mode: mode === 'inline' ? otherMode : 'inline' });
+  setHost({ displayMode: r.mode });
+});
+
 function show(next) {
   state = next;
   userMoved = false;
@@ -613,7 +632,7 @@ addEventListener('message', (ev) => {
     const s = m.params.structuredContent;
     if (s && s.diagram) show(s);
   } else if (m.method === 'ui/notifications/host-context-changed') {
-    setTheme(m.params.theme);
+    setHost(m.params);
   } else if (m.id !== undefined) {
     post({ id: m.id, result: {} }); // ping, teardown
   }
@@ -621,9 +640,9 @@ addEventListener('message', (ev) => {
 
 (async () => {
   if (parent === window) return;
-  const r = await request('ui/initialize', { protocolVersion: '2026-01-26', appInfo: { name: 'napkin', version: '0.1.0' }, appCapabilities: {} });
+  const r = await request('ui/initialize', { protocolVersion: '2026-01-26', appInfo: { name: 'napkin', version: '0.1.0' }, appCapabilities: { availableDisplayModes: ['inline', 'pip', 'fullscreen'] } });
   connected = true;
-  setTheme(r.hostContext && r.hostContext.theme);
+  setHost(r.hostContext);
   notify('ui/notifications/initialized', {});
   if (state) resize();
   setTimeout(poll, 2000);
