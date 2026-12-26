@@ -1,0 +1,633 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; background: transparent; overflow: hidden; font-family: ui-sans-serif, system-ui, sans-serif; }
+  #wrap { position: relative; height: 480px; }
+  svg { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+  svg:active { cursor: grabbing; }
+  #bar { position: absolute; right: 8px; bottom: 8px; display: flex; gap: 4px; }
+  button { font: 13px system-ui; min-width: 28px; height: 28px; border-radius: 6px; border: 1px solid #8886; background: #8882; color: inherit; cursor: pointer; }
+  body.dark { color: #eee; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <svg id="svg" xmlns="http://www.w3.org/2000/svg"></svg>
+  <div id="bar"><button data-z="1.25" title="Zoom in">+</button><button data-z="0.8" title="Zoom out">−</button><button data-z="fit" title="Fit">Fit</button></div>
+</div>
+<script>
+'use strict';
+const NS = 'http://www.w3.org/2000/svg';
+const FONT = 'ui-sans-serif, system-ui, sans-serif';
+const svg = document.getElementById('svg');
+const ctx = document.createElement('canvas').getContext('2d');
+
+const THEMES = {
+  light: { ink: '#222', line: '#555', bg: '#ffffff', group: '#00000008', gray: ['#f1f1f1', '#888'], blue: ['#dcebff', '#3b7dd8'], green: ['#dcf5e2', '#3a9d5d'], yellow: ['#fff3c4', '#c99a0c'], orange: ['#ffe3cc', '#d9741f'], red: ['#ffdede', '#cc4444'], purple: ['#ecdfff', '#8a5cd1'] },
+  dark: { ink: '#eee', line: '#aaa', bg: '#1f1f1f', group: '#ffffff0a', gray: ['#3a3a3a', '#999'], blue: ['#1e3a5f', '#6aa6f0'], green: ['#1f4330', '#62c586'], yellow: ['#4a3d0e', '#e0bb3f'], orange: ['#53300f', '#f0984a'], red: ['#572323', '#ee7777'], purple: ['#382757', '#b18cf0'] },
+};
+let theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+let state = null; // {diagram, rev, focus, snapshots}
+let view = null;  // viewBox {x, y, w, h}
+let bounds = null, boxes = new Map(), userMoved = false;
+
+// ---------- svg helpers ----------
+function el(name, attrs, parent) {
+  const e = document.createElementNS(NS, name);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function textWidth(s, size = 14, weight = 400) {
+  ctx.font = `${weight} ${size}px ${FONT}`;
+  return ctx.measureText(s).width;
+}
+function label(parent, lines, x, y, T, { size = 14, weight = 400, anchor = 'middle' } = {}) {
+  const t = el('text', { x, y, fill: T.ink, 'font-family': FONT, 'font-size': size, 'font-weight': weight, 'text-anchor': anchor }, parent);
+  const lh = size * 1.3;
+  lines.forEach((l, i) => {
+    el('tspan', { x, y: y + (i - (lines.length - 1) / 2) * lh + size * 0.35 }, t).textContent = l;
+  });
+  return t;
+}
+const linesOf = (s) => String(s).split('\n');
+
+// ---------- node shapes ----------
+function measure(n) {
+  const shape = n.shape || 'box';
+  const lines = linesOf(n.label ?? n.id);
+  const tw = Math.max(0, ...lines.map((l) => textWidth(l, 14, shape === 'class' ? 600 : 400)));
+  const th = lines.length * 18;
+  let w = Math.max(80, tw + 32), h = Math.max(40, th + 20);
+  if (shape === 'diamond') { w = tw * 1.4 + 56; h = th * 1.6 + 36; }
+  else if (shape === 'ellipse' || shape === 'cloud') { w = tw * 1.3 + 40; h = th + 36; }
+  else if (shape === 'circle') { w = h = Math.max(56, Math.hypot(tw, th) + 20); }
+  else if (shape === 'hexagon' || shape === 'parallelogram') { w += 28; }
+  else if (shape === 'cylinder') { h += 16; }
+  else if (shape === 'actor') { w = Math.max(50, tw + 8); h = 56 + th; }
+  else if (shape === 'dot' || shape === 'ring') { w = h = 24; }
+  else if (shape === 'text') { w = tw + 8; h = th + 4; }
+  return { w: n.w ?? w, h: n.h ?? h };
+}
+
+function drawNode(parent, n, b, T) {
+  const shape = n.shape || 'box';
+  const [fill, stroke] = T[n.color || (shape === 'note' ? 'yellow' : 'gray')];
+  const g = el('g', {}, parent);
+  const style = { fill, stroke, 'stroke-width': 1.5 };
+  const { x, y, w, h } = b;
+  const cx = x + w / 2, cy = y + h / 2;
+  const path = (d, extra) => el('path', { d, ...style, ...extra }, g);
+  const rect = (rx) => el('rect', { x, y, width: w, height: h, rx, ...style }, g);
+  let ty = cy;
+  if (shape === 'box') rect(8);
+  else if (shape === 'pill') rect(h / 2);
+  else if (shape === 'diamond') path(`M${cx} ${y}L${x + w} ${cy}L${cx} ${y + h}L${x} ${cy}Z`);
+  else if (shape === 'ellipse' || shape === 'circle') {
+    // In free layouts circles overlap on purpose (Venn), so let what is behind show through.
+    el('ellipse', { cx, cy, rx: w / 2, ry: h / 2, ...style, ...(state.diagram.layout === 'free' ? { 'fill-opacity': 0.55 } : {}) }, g);
+  }
+  else if (shape === 'hexagon') path(`M${x + 14} ${y}H${x + w - 14}L${x + w} ${cy}L${x + w - 14} ${y + h}H${x + 14}L${x} ${cy}Z`);
+  else if (shape === 'parallelogram') path(`M${x + 16} ${y}H${x + w}L${x + w - 16} ${y + h}H${x}Z`);
+  else if (shape === 'cylinder') {
+    path(`M${x} ${y + 8}a${w / 2} 8 0 0 1 ${w} 0V${y + h - 8}a${w / 2} 8 0 0 1 ${-w} 0Z`);
+    path(`M${x} ${y + 8}a${w / 2} 8 0 0 0 ${w} 0`, { fill: 'none' });
+    ty += 6;
+  } else if (shape === 'note') {
+    path(`M${x} ${y}H${x + w - 12}L${x + w} ${y + 12}V${y + h}H${x}Z`);
+    path(`M${x + w - 12} ${y}v12h12`, { fill: 'none' });
+  } else if (shape === 'cloud') {
+    path(`M${x + w * .25} ${y + h * .9}C${x - w * .05} ${y + h * .95} ${x - w * .05} ${y + h * .35} ${x + w * .2} ${y + h * .3}C${x + w * .2} ${y - h * .05} ${x + w * .55} ${y - h * .1} ${x + w * .65} ${y + h * .18}C${x + w * .95} ${y + h * .05} ${x + w * 1.08} ${y + h * .55} ${x + w * .85} ${y + h * .7}C${x + w * .85} ${y + h * 1.02} ${x + w * .4} ${y + h * 1.08} ${x + w * .25} ${y + h * .9}Z`);
+  } else if (shape === 'actor') {
+    el('circle', { cx, cy: y + 10, r: 9, ...style }, g);
+    path(`M${cx} ${y + 19}V${y + 36}M${cx - 14} ${y + 26}H${cx + 14}M${cx} ${y + 36}l-11 14M${cx} ${y + 36}l11 14`, { fill: 'none' });
+    ty = y + 56 + (h - 56) / 2;
+  } else if (shape === 'class') {
+    rect(4);
+    const parts = String(n.label ?? n.id).split(/\n-{3,}\n?/);
+    let at = y + 10;
+    parts.forEach((part, i) => {
+      const lines = part === '' ? [''] : linesOf(part);
+      const ph = lines.length * 18;
+      if (i) el('line', { x1: x, x2: x + w, y1: at - 4, y2: at - 4, stroke, 'stroke-width': 1 }, g);
+      label(g, lines, i ? x + 12 : cx, at + ph / 2, T, i ? { anchor: 'start' } : { weight: 600 });
+      at += ph + 8;
+    });
+    return;
+  } else if (shape === 'dot') el('circle', { cx, cy, r: w / 2 - 2, fill: T.ink }, g);
+  else if (shape === 'ring') {
+    el('circle', { cx, cy, r: w / 2 - 2, fill: 'none', stroke: T.ink, 'stroke-width': 2 }, g);
+    el('circle', { cx, cy, r: w / 2 - 7, fill: T.ink }, g);
+  }
+  if (shape !== 'dot' && shape !== 'ring') label(g, linesOf(n.label ?? n.id), cx, ty, T);
+}
+
+// Class boxes need room for their compartment rules.
+function sizeOf(n) {
+  const s = measure(n);
+  if (n.shape === 'class' && n.h === undefined) {
+    const parts = String(n.label ?? n.id).split(/\n-{3,}\n?/);
+    s.h = 12 + parts.reduce((sum, p) => sum + Math.max(1, linesOf(p).length) * 18 + 8, 0);
+  }
+  return s;
+}
+
+// ---------- layered layout ----------
+// Lays out one level: items are {id, w, h}; links are {a, b, lw} between items of this level.
+// Works top-to-bottom; for left-to-right the caller swaps w/h and x/y.
+function layer(items, links, gapX, gapY) {
+  const byId = new Map(items.map((i) => [i.id, i]));
+  const out = new Map(items.map((i) => [i.id, []]));
+  links.forEach((l) => out.get(l.a).push(l));
+
+  // Break cycles: edges that point back up the depth-first tree are reversed for ranking.
+  const seen = new Map();
+  const visit = (id) => {
+    seen.set(id, 1);
+    for (const l of out.get(id)) {
+      if (seen.get(l.b) === 1) l.back = true;
+      else if (!seen.has(l.b)) visit(l.b);
+    }
+    seen.set(id, 2);
+  };
+  // Start in the order given, so what was listed first stays at the top of a loop.
+  items.forEach((i) => seen.has(i.id) || visit(i.id));
+  const dag = links.map((l) => (l.back ? { u: l.b, v: l.a, l } : { u: l.a, v: l.b, l }));
+
+  // Longest-path ranking.
+  items.forEach((i) => { i.rank = 0; });
+  for (let pass = 0; pass < items.length; pass++) {
+    let changed = false;
+    for (const { u, v } of dag) {
+      if (byId.get(v).rank < byId.get(u).rank + 1) { byId.get(v).rank = byId.get(u).rank + 1; changed = true; }
+    }
+    if (!changed) break;
+  }
+
+  // Edges spanning several ranks get a placeholder in each, which reserves room for the line.
+  const ranks = [];
+  const put = (n) => (ranks[n.rank] || (ranks[n.rank] = [])).push(n);
+  items.forEach((i) => { i.up = []; i.down = []; put(i); });
+  for (const { u, v, l } of dag) {
+    let prev = byId.get(u);
+    const via = [];
+    for (let r = prev.rank + 1; r < byId.get(v).rank; r++) {
+      const d = { dummy: true, w: Math.max(8, l.lw), h: 0, rank: r, up: [], down: [] };
+      put(d);
+      prev.down.push(d); d.up.push(prev);
+      via.push(d);
+      prev = d;
+    }
+    prev.down.push(byId.get(v)); byId.get(v).up.push(prev);
+    l.via = l.back ? via.reverse() : via;
+  }
+
+  // Fewer crossings: repeatedly sort each rank by the average position of its neighbours.
+  const index = () => ranks.forEach((r) => r.forEach((n, i) => { n.pos = i; }));
+  index();
+  for (let it = 0; it < 8; it++) {
+    const down = it % 2 === 0;
+    const order = down ? ranks : ranks.slice().reverse();
+    for (const r of order) {
+      const key = new Map(r.map((n) => {
+        const near = down ? n.up : n.down;
+        return [n, near.length ? near.reduce((s, m) => s + m.pos, 0) / near.length : n.pos];
+      }));
+      r.sort((a, b) => key.get(a) - key.get(b));
+      r.forEach((n, i) => { n.pos = i; });
+    }
+  }
+
+  // Coordinates: pull each node toward its neighbours while keeping the order and the gaps.
+  for (const r of ranks) {
+    let x = 0;
+    for (const n of r) { n.x = x; x += n.w + gapX; }
+    const off = (x - gapX) / 2;
+    r.forEach((n) => { n.x -= off; });
+  }
+  const mid = (n) => n.x + n.w / 2;
+  for (let it = 0; it < 12; it++) {
+    const down = it % 2 === 0;
+    const order = down ? ranks : ranks.slice().reverse();
+    for (const r of order) {
+      const want = r.map((n) => {
+        const near = down ? n.up : n.down;
+        const all = near.length ? near : n.up.concat(n.down);
+        return all.length ? all.reduce((s, m) => s + mid(m), 0) / all.length - n.w / 2 : n.x;
+      });
+      const left = [], right = [];
+      r.forEach((n, i) => { left[i] = i ? Math.max(want[i], left[i - 1] + r[i - 1].w + gapX) : want[i]; });
+      for (let i = r.length - 1; i >= 0; i--) right[i] = i < r.length - 1 ? Math.min(want[i], right[i + 1] - r[i].w - gapX) : want[i];
+      r.forEach((n, i) => { n.x = (left[i] + right[i]) / 2; });
+      for (let i = 1; i < r.length; i++) r[i].x = Math.max(r[i].x, r[i - 1].x + r[i - 1].w + gapX);
+    }
+  }
+
+  let y = 0;
+  for (const r of ranks) {
+    const h = Math.max(...r.map((n) => n.h));
+    r.forEach((n) => { n.y = y + (h - n.h) / 2; });
+    y += h + gapY;
+  }
+  const all = ranks.flat();
+  const minX = all.length ? Math.min(...all.map((n) => n.x)) : 0;
+  all.forEach((n) => { n.x -= minX; });
+  return { w: all.length ? Math.max(...all.map((n) => n.x + n.w)) : 0, h: Math.max(0, y - gapY) };
+}
+
+// Lays out groups from the inside out, each group becoming one box in its parent.
+function autoLayout(d) {
+  const right = d.layout === 'right';
+  const parent = new Map([...d.nodes, ...d.groups].map((i) => [i.id, i.group]));
+  const chain = (id) => { const c = []; for (; id !== undefined; id = parent.get(id)) c.push(id); return c; };
+  const routes = d.edges.map(() => []);
+  const labelW = (e) => (e.label ? Math.max(...linesOf(e.label).map((l) => textWidth(l, 12))) + 12 : 0);
+
+  function level(gid) {
+    const items = [];
+    for (const n of d.nodes.filter((n) => n.group === gid)) {
+      const s = sizeOf(n);
+      items.push({ id: n.id, w: right ? s.h : s.w, h: right ? s.w : s.h, size: s });
+    }
+    for (const g of d.groups.filter((g) => g.group === gid)) {
+      const inner = level(g.id);
+      let w = Math.max(inner.size.w, textWidth(g.label || '', 13, 600) + 8) + 32;
+      const h = inner.size.h + 48;
+      items.push({ id: g.id, w: right ? h : w, h: right ? w : h, size: { w, h }, inner });
+    }
+    const ids = new Set(items.map((i) => i.id));
+    const links = [];
+    d.edges.forEach((e, i) => {
+      const a = chain(e.from).find((x) => ids.has(x));
+      const b = chain(e.to).find((x) => ids.has(x));
+      if (a !== undefined && b !== undefined && a !== b) links.push({ a, b, i, lw: right ? 20 : labelW(e) });
+    });
+    const labelled = links.some((l) => d.edges[l.i].label);
+    const widest = Math.max(0, ...links.map((l) => labelW(d.edges[l.i])));
+    const gapY = right ? Math.max(56, widest + 32) : labelled ? 68 : 52;
+    const size = layer(items, links, right ? 28 : 40, gapY);
+    return { items, links, size: right ? { w: size.h, h: size.w } : size };
+  }
+
+  function place(tree, ox, oy) {
+    for (const it of tree.items) {
+      const x = ox + (right ? it.y : it.x), y = oy + (right ? it.x : it.y);
+      boxes.set(it.id, { x, y, w: it.size.w, h: it.size.h });
+      if (it.inner) place(it.inner, x + (it.size.w - it.inner.size.w) / 2, y + 32);
+    }
+    for (const l of tree.links) {
+      routes[l.i] = l.via.map((v) => (right ? { x: ox + v.y, y: oy + v.x + v.w / 2 } : { x: ox + v.x + v.w / 2, y: oy + v.y }));
+    }
+  }
+  place(level(undefined), 0, 0);
+  return routes;
+}
+
+// ---------- edges ----------
+// Where the line from a box's centre toward p leaves the shape.
+function clip(b, p, shape) {
+  const cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+  const dx = p.x - cx, dy = p.y - cy;
+  if (!dx && !dy) return { x: cx, y: cy };
+  const nx = Math.abs(dx) / (b.w / 2), ny = Math.abs(dy) / (b.h / 2);
+  let k;
+  if (shape === 'diamond') k = 1 / (nx + ny);
+  else if (['ellipse', 'circle', 'dot', 'ring'].includes(shape)) k = 1 / Math.hypot(nx, ny);
+  else k = 1 / Math.max(nx, ny);
+  return { x: cx + dx * k, y: cy + dy * k };
+}
+
+function drawEnd(parent, kind, tip, from, T) {
+  if (!kind || kind === 'none') return;
+  const a = Math.atan2(tip.y - from.y, tip.x - from.x);
+  const g = el('g', { transform: `translate(${tip.x} ${tip.y}) rotate(${a * 180 / Math.PI})` }, parent);
+  const s = { stroke: T.line, 'stroke-width': 1.5, fill: T.line, 'stroke-linejoin': 'round' };
+  const path = (d, extra) => el('path', { d, ...s, ...extra }, g);
+  if (kind === 'arrow') path('M0 0L-10 -5L-10 5Z');
+  else if (kind === 'triangle') path('M0 0L-13 -7L-13 7Z', { fill: T.bg });
+  else if (kind === 'diamond' || kind === 'diamond-filled') path('M0 0L-9 -5L-18 0L-9 5Z', kind === 'diamond' ? { fill: T.bg } : {});
+  else if (kind === 'circle') el('circle', { cx: -5, cy: 0, r: 4.5, ...s, fill: T.bg }, g);
+  else if (kind === 'cross') path('M-12 -5L-2 5M-12 5L-2 -5');
+  else if (kind === 'one') path('M-7 -6V6M-12 -6V6');
+  else if (kind === 'many') path('M-12 0L0 -7M-12 0L0 7M-12 0L0 0', { fill: 'none' });
+}
+
+function edgeLabel(parent, textValue, p, T) {
+  const lines = linesOf(textValue);
+  const w = Math.max(...lines.map((l) => textWidth(l, 12))) + 8;
+  const h = lines.length * 15.6 + 2;
+  el('rect', { x: p.x - w / 2, y: p.y - h / 2, width: w, height: h, rx: 4, fill: T.bg }, parent);
+  label(parent, lines, p.x, p.y, T, { size: 12 });
+}
+
+// A smooth curve through the points that leaves and arrives along the flow direction.
+function curve(pts, right) {
+  let d = `M${pts[0].x} ${pts[0].y}`;
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i];
+    const m = right ? (a.x + b.x) / 2 : (a.y + b.y) / 2;
+    d += right ? `C${m} ${a.y} ${m} ${b.y} ${b.x} ${b.y}` : `C${a.x} ${m} ${b.x} ${m} ${b.x} ${b.y}`;
+  }
+  return d;
+}
+
+function drawEdges(parent, labels, d, routes, T) {
+  const shapeOf = new Map(d.nodes.map((n) => [n.id, n.shape || 'box']));
+  const pairs = new Set(d.edges.map((e) => JSON.stringify([e.from, e.to])));
+  const right = d.layout === 'right';
+  d.edges.forEach((e, i) => {
+    const a = boxes.get(e.from), b = boxes.get(e.to);
+    const dashed = e.style === 'dashed';
+    const line = { fill: 'none', stroke: T.line, 'stroke-width': e.style === 'thick' ? 3.5 : 1.5, ...(dashed ? { 'stroke-dasharray': '6 5' } : {}) };
+    let pathD, start, end, startFrom, endFrom, mid;
+    if (e.from === e.to) {
+      const x = a.x + a.w, y = a.y + a.h / 2;
+      start = { x, y: y - 8 }; end = { x, y: y + 8 };
+      pathD = `M${start.x} ${start.y}C${x + 40} ${y - 30} ${x + 40} ${y + 30} ${end.x} ${end.y}`;
+      startFrom = { x: x + 40, y: y - 30 }; endFrom = { x: x + 40, y: y + 30 };
+      mid = { x: x + 34 + textWidth(e.label || '', 12) / 2, y };
+    } else {
+      const centre = (r) => ({ x: r.x + r.w / 2, y: r.y + r.h / 2 });
+      const via = routes[i] || [];
+      const ca = centre(a), cb = centre(b);
+      start = clip(a, via[0] || cb, shapeOf.get(e.from));
+      end = clip(b, via[via.length - 1] || ca, shapeOf.get(e.to));
+      const pts = [start, ...via, end];
+      const both = e.from !== e.to && pairs.has(JSON.stringify([e.to, e.from]));
+      const forward = right ? end.x > start.x + 20 : end.y > start.y + 20;
+      if (d.layout !== 'free' && forward && !both) {
+        pathD = curve(pts, right);
+        const horiz = right;
+        startFrom = horiz ? { x: start.x - 1, y: start.y } : { x: start.x, y: start.y - 1 };
+        endFrom = horiz ? { x: end.x - 1, y: end.y } : { x: end.x, y: end.y - 1 };
+      } else {
+        // Back and two-way edges bow to one side so they do not sit on top of each other.
+        const bow = both ? 26 : d.layout !== 'free' && !via.length ? 36 : 0;
+        const len = Math.hypot(end.x - start.x, end.y - start.y) || 1;
+        const off = { x: -(end.y - start.y) / len * bow, y: (end.x - start.x) / len * bow };
+        if (via.length) {
+          pathD = `M${start.x} ${start.y}` + via.map((p) => `L${p.x} ${p.y}`).join('') + `L${end.x} ${end.y}`;
+          startFrom = via[0]; endFrom = via[via.length - 1];
+        } else {
+          const c = { x: (start.x + end.x) / 2 + off.x * 2, y: (start.y + end.y) / 2 + off.y * 2 };
+          start = clip(a, c, shapeOf.get(e.from));
+          end = clip(b, c, shapeOf.get(e.to));
+          pathD = `M${start.x} ${start.y}Q${c.x} ${c.y} ${end.x} ${end.y}`;
+          startFrom = c; endFrom = c;
+        }
+      }
+      const probe = el('path', { d: pathD }, parent);
+      const at = probe.getPointAtLength(probe.getTotalLength() / 2);
+      mid = { x: at.x, y: at.y };
+      probe.remove();
+    }
+    el('path', { d: pathD, ...line }, parent);
+    drawEnd(parent, e.head ?? 'arrow', end, endFrom, T);
+    drawEnd(parent, e.tail, start, startFrom, T);
+    if (e.label) edgeLabel(labels, e.label, mid, T);
+  });
+}
+
+// ---------- sequence diagrams ----------
+function drawSequence(root, d, T) {
+  const sizes = d.nodes.map(sizeOf);
+  const col = new Map(d.nodes.map((n, i) => [n.id, i]));
+  const gaps = d.nodes.map((_, i) => (i + 1 < d.nodes.length ? (sizes[i].w + sizes[i + 1].w) / 2 + 40 : 0));
+  for (const e of d.edges) {
+    const i = col.get(e.from), j = col.get(e.to);
+    if (i === undefined || j === undefined) continue;
+    const need = Math.max(0, ...linesOf(e.label || '').map((l) => textWidth(l, 12))) + 36;
+    const lo = Math.min(i, j), hi = Math.max(i, j);
+    const span = hi === lo ? 1 : hi - lo;
+    for (let k = lo; k < lo + span && k < gaps.length; k++) gaps[k] = Math.max(gaps[k], need / span);
+  }
+  const xs = [];
+  d.nodes.forEach((_, i) => { xs[i] = i ? xs[i - 1] + gaps[i - 1] : sizes[0].w / 2; });
+  const top = Math.max(40, ...sizes.map((s) => s.h));
+  let y = top + 24;
+  const messages = d.edges.filter((e) => col.has(e.from) && col.has(e.to)).map((e) => {
+    const lines = e.label ? linesOf(e.label).length : 0;
+    y += 16 + lines * 16;
+    const at = y;
+    if (e.from === e.to) y += 24;
+    return { e, y: at, lines };
+  });
+  const bottom = y + 30;
+  d.nodes.forEach((n, i) => {
+    el('line', { x1: xs[i], x2: xs[i], y1: top, y2: bottom, stroke: T.line, 'stroke-width': 1, 'stroke-dasharray': '3 4' }, root);
+    const b = { x: xs[i] - sizes[i].w / 2, y: top - sizes[i].h, w: sizes[i].w, h: sizes[i].h };
+    boxes.set(n.id, { ...b, h: bottom - b.y });
+    drawNode(root, n, b, T);
+  });
+  for (const { e, y: at, lines } of messages) {
+    const x1 = xs[col.get(e.from)], x2 = xs[col.get(e.to)];
+    const self = e.from === e.to;
+    const end = self ? { x: x1, y: at + 20 } : { x: x2, y: at };
+    el('path', { d: self ? `M${x1} ${at}h32v20h-32` : `M${x1} ${at}H${x2}`, fill: 'none', stroke: T.line, 'stroke-width': e.style === 'thick' ? 3.5 : 1.5, ...(e.style === 'dashed' ? { 'stroke-dasharray': '6 5' } : {}) }, root);
+    drawEnd(root, e.head ?? 'arrow', end, { x: self ? x1 + 32 : x1, y: end.y }, T);
+    drawEnd(root, e.tail, { x: x1, y: at }, { x: self ? x1 + 32 : x2, y: at }, T);
+    if (e.label) label(root, linesOf(e.label), self ? x1 + 40 : (x1 + x2) / 2, self ? at + 10 : at - 4 - lines * 8, T, { size: 12, anchor: self ? 'start' : 'middle' });
+  }
+}
+
+// ---------- render ----------
+function render() {
+  const d = state.diagram;
+  const T = THEMES[theme];
+  document.body.classList.toggle('dark', theme === 'dark');
+  svg.replaceChildren();
+  boxes = new Map();
+  const root = el('g', {}, svg);
+  if (!d.nodes.length && !d.groups.length) {
+    label(root, ['Nothing drawn yet'], 0, 0, T);
+  } else if (d.layout === 'sequence') {
+    drawSequence(root, d, T);
+  } else {
+    let routes = [];
+    if (d.layout === 'free') {
+      d.nodes.forEach((n) => boxes.set(n.id, { x: n.x, y: n.y, ...sizeOf(n) }));
+      // Groups wrap their members, innermost first.
+      const depth = (g) => (g.group === undefined ? 0 : 1 + depth(d.groups.find((p) => p.id === g.group)));
+      for (const g of d.groups.slice().sort((a, b) => depth(b) - depth(a))) {
+        const inside = [...d.nodes, ...d.groups].filter((c) => c.group === g.id).map((c) => boxes.get(c.id)).filter(Boolean);
+        if (!inside.length) continue;
+        const x = Math.min(...inside.map((b) => b.x)) - 16, y = Math.min(...inside.map((b) => b.y)) - 32;
+        boxes.set(g.id, { x, y, w: Math.max(...inside.map((b) => b.x + b.w)) + 16 - x, h: Math.max(...inside.map((b) => b.y + b.h)) + 16 - y });
+      }
+    } else {
+      routes = autoLayout(d);
+    }
+    // Parents are placed before children by size, so draw the biggest groups first.
+    const groups = d.groups.filter((g) => boxes.has(g.id)).sort((a, b) => boxes.get(b.id).w * boxes.get(b.id).h - boxes.get(a.id).w * boxes.get(a.id).h);
+    for (const g of groups) {
+      const b = boxes.get(g.id);
+      el('rect', { x: b.x, y: b.y, width: b.w, height: b.h, rx: 12, fill: g.color ? T[g.color][0] + '55' : T.group, stroke: g.color ? T[g.color][1] : T.line, 'stroke-width': 1, 'stroke-dasharray': '4 4' }, root);
+      label(root, [g.label ?? g.id], b.x + 12, b.y + 16, T, { size: 13, weight: 600, anchor: 'start' });
+    }
+    const lines = el('g', {}, root), nodes = el('g', {}, root), labels = el('g', {}, root);
+    // Free pictures may stack shapes, so there the edges go on top.
+    d.nodes.forEach((n) => drawNode(nodes, n, boxes.get(n.id), T));
+    drawEdges(lines, labels, d, routes, T);
+    if (d.layout === 'free') root.insertBefore(lines, labels);
+  }
+  const bb = root.getBBox();
+  const titleH = d.title ? 36 : 0;
+  if (d.title) label(svg, [d.title], bb.x + bb.width / 2, bb.y - 22, T, { size: 17, weight: 600 });
+  const tw = d.title ? textWidth(d.title, 17, 600) : 0;
+  const w = Math.max(bb.width, tw);
+  bounds = { x: bb.x - (w - bb.width) / 2 - 24, y: bb.y - titleH - 24, w: w + 48, h: bb.height + titleH + 48 };
+  resize();
+}
+
+// ---------- view ----------
+function apply() { svg.setAttribute('viewBox', `${view.x} ${view.y} ${view.w} ${view.h}`); }
+
+// Shows the given area, centred, without magnifying small diagrams too much.
+function frame(area) {
+  const sw = svg.clientWidth || 600, sh = svg.clientHeight || 400;
+  const scale = Math.min(sw / area.w, sh / area.h, 1.5);
+  view = { w: sw / scale, h: sh / scale };
+  view.x = area.x + area.w / 2 - view.w / 2;
+  view.y = area.y + area.h / 2 - view.h / 2;
+  apply();
+}
+
+function fit() {
+  const focus = (state.focus || []).map((id) => boxes.get(id)).filter(Boolean);
+  if (!focus.length) return frame(bounds);
+  const x = Math.min(...focus.map((b) => b.x)) - 30, y = Math.min(...focus.map((b) => b.y)) - 30;
+  frame({ x, y, w: Math.max(...focus.map((b) => b.x + b.w)) + 30 - x, h: Math.max(...focus.map((b) => b.y + b.h)) + 30 - y });
+}
+
+function resize() {
+  const width = document.documentElement.clientWidth || 600;
+  const height = Math.round(Math.max(220, Math.min(600, bounds.h * Math.min(1, width / bounds.w))));
+  document.getElementById('wrap').style.height = `${height}px`;
+  if (!userMoved) fit();
+  notify('ui/notifications/size-changed', { height });
+}
+
+function zoom(factor, cx, cy) {
+  const r = svg.getBoundingClientRect();
+  const px = view.x + ((cx ?? r.left + r.width / 2) - r.left) / r.width * view.w;
+  const py = view.y + ((cy ?? r.top + r.height / 2) - r.top) / r.height * view.h;
+  view = { x: px - (px - view.x) / factor, y: py - (py - view.y) / factor, w: view.w / factor, h: view.h / factor };
+  userMoved = true;
+  apply();
+}
+
+document.getElementById('bar').addEventListener('click', (ev) => {
+  const z = ev.target.dataset.z;
+  if (!z || !view) return;
+  if (z === 'fit') { userMoved = false; state.focus = []; fit(); }
+  else zoom(Number(z));
+});
+// Plain scrolling is left to the chat; pinch or ctrl/cmd + scroll zooms.
+svg.addEventListener('wheel', (ev) => {
+  if (!view || !(ev.ctrlKey || ev.metaKey)) return;
+  ev.preventDefault();
+  zoom(Math.exp(-ev.deltaY * 0.01), ev.clientX, ev.clientY);
+}, { passive: false });
+let drag = null;
+svg.addEventListener('pointerdown', (ev) => { drag = { x: ev.clientX, y: ev.clientY }; svg.setPointerCapture(ev.pointerId); });
+svg.addEventListener('pointerup', () => { drag = null; });
+svg.addEventListener('pointermove', (ev) => {
+  if (!drag || !view) return;
+  const k = view.w / svg.clientWidth;
+  view.x -= (ev.clientX - drag.x) * k;
+  view.y -= (ev.clientY - drag.y) * k;
+  drag = { x: ev.clientX, y: ev.clientY };
+  userMoved = true;
+  apply();
+});
+addEventListener('resize', () => { if (state && !userMoved) fit(); });
+
+// ---------- host connection (MCP Apps) ----------
+const pending = new Map();
+let nextId = 1, connected = false;
+const post = (msg) => parent !== window && parent.postMessage({ jsonrpc: '2.0', ...msg }, '*');
+function notify(method, params) { if (connected) post({ method, params }); }
+function request(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    post({ id, method, params });
+  });
+}
+
+function setTheme(t) {
+  if ((t !== 'light' && t !== 'dark') || t === theme) return;
+  theme = t;
+  if (state) render();
+}
+
+function show(next) {
+  state = next;
+  userMoved = false;
+  render();
+  if (state.snapshots) snapshot(state.rev).catch(() => {});
+}
+
+// Development aid: hand the server a PNG of what was drawn.
+async function snapshot(rev) {
+  const scale = Math.min(2, 1600 / Math.max(bounds.w, bounds.h));
+  const copy = svg.cloneNode(true);
+  copy.setAttribute('viewBox', `${bounds.x} ${bounds.y} ${bounds.w} ${bounds.h}`);
+  copy.setAttribute('width', bounds.w * scale);
+  copy.setAttribute('height', bounds.h * scale);
+  const img = new Image();
+  img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(copy));
+  await img.decode();
+  const c = document.createElement('canvas');
+  c.width = Math.ceil(bounds.w * scale);
+  c.height = Math.ceil(bounds.h * scale);
+  const g = c.getContext('2d');
+  g.fillStyle = THEMES[theme].bg;
+  g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(img, 0, 0);
+  await request('tools/call', { name: 'save_snapshot', arguments: { png: c.toDataURL('image/png').split(',')[1], rev } });
+}
+
+// Older views in the chat follow later changes.
+async function poll() {
+  if (state && !document.hidden) {
+    try {
+      const r = await request('tools/call', { name: 'get_state', arguments: { rev: state.rev } });
+      const s = r.structuredContent;
+      if (s && s.diagram) show({ ...s, focus: [] });
+    } catch { /* host does not allow it; keep what we have */ }
+  }
+  setTimeout(poll, 2000);
+}
+
+addEventListener('message', (ev) => {
+  if (ev.source !== parent) return;
+  const m = ev.data;
+  if (!m || m.jsonrpc !== '2.0') return;
+  if (m.id !== undefined && !m.method) {
+    const p = pending.get(m.id);
+    if (p) { pending.delete(m.id); m.error ? p.reject(m.error) : p.resolve(m.result); }
+  } else if (m.method === 'ui/notifications/tool-result') {
+    const s = m.params.structuredContent;
+    if (s && s.diagram) show(s);
+  } else if (m.method === 'ui/notifications/host-context-changed') {
+    setTheme(m.params.theme);
+  } else if (m.id !== undefined) {
+    post({ id: m.id, result: {} }); // ping, teardown
+  }
+});
+
+(async () => {
+  if (parent === window) return;
+  const r = await request('ui/initialize', { protocolVersion: '2026-01-26', appInfo: { name: 'napkin', version: '0.1.0' }, appCapabilities: {} });
+  connected = true;
+  setTheme(r.hostContext && r.hostContext.theme);
+  notify('ui/notifications/initialized', {});
+  if (state) resize();
+  setTimeout(poll, 2000);
+})();
+</script>
+</body>
+</html>
