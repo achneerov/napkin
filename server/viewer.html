@@ -1,0 +1,439 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  :root { --bg: #fff; --fg: #222; --box: #f6f6f4; }
+  :root.dark { --bg: #1f1f1e; --fg: #eee; --box: #2c2c2a; }
+  html, body { margin: 0; height: 100vh; min-height: 420px; background: var(--bg); overflow: hidden; }
+  svg#stage { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; user-select: none; font: 14px sans-serif; }
+  svg#stage:active { cursor: grabbing; }
+  .shape { fill: var(--box); stroke: var(--fg); }
+  .solid { fill: var(--fg); stroke: var(--fg); }
+  .hollow { fill: var(--bg); stroke: var(--fg); }
+  marker path { fill: none; stroke: var(--fg); stroke-width: 1.2px; }
+  marker path.solid { fill: var(--fg); }
+  marker path.hollow { fill: var(--bg); }
+  .line { fill: none; stroke: var(--fg); }
+  .dashed { stroke-dasharray: 6 4; }
+  .thick { stroke-width: 3px; }
+  .group { fill: none; stroke: var(--fg); stroke-dasharray: 4 3; stroke-opacity: 0.6; }
+  text { fill: var(--fg); stroke: none; text-anchor: middle; }
+  .left { text-anchor: start; }
+  .bold { font-weight: bold; }
+  .edge-label { paint-order: stroke; stroke: var(--bg); stroke-width: 5px; font-size: 12px; }
+</style>
+<svg id="stage">
+  <defs>
+    <marker id="m-arrow" viewBox="0 0 20 18" refX="20" refY="9" markerWidth="20" markerHeight="18" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="solid" d="M8 3L20 9L8 15z"/></marker>
+    <marker id="m-open" viewBox="0 0 20 18" refX="20" refY="9" markerWidth="20" markerHeight="18" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M9 3L20 9L9 15"/></marker>
+    <marker id="m-triangle" viewBox="0 0 20 18" refX="20" refY="9" markerWidth="20" markerHeight="18" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="hollow" d="M5 2L20 9L5 16z"/></marker>
+    <marker id="m-diamond" viewBox="0 0 20 18" refX="20" refY="9" markerWidth="20" markerHeight="18" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="hollow" d="M0 9L10 4L20 9L10 14z"/></marker>
+    <marker id="m-filled-diamond" viewBox="0 0 20 18" refX="20" refY="9" markerWidth="20" markerHeight="18" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="solid" d="M0 9L10 4L20 9L10 14z"/></marker>
+    <marker id="m-circle" viewBox="0 0 20 18" refX="20" refY="9" markerWidth="20" markerHeight="18" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><circle class="hollow" cx="15" cy="9" r="4.5"/></marker>
+    <marker id="m-cross" viewBox="0 0 20 18" refX="20" refY="9" markerWidth="20" markerHeight="18" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M8 4L18 14M8 14L18 4"/></marker>
+    <marker id="m-one" viewBox="0 0 20 18" refX="20" refY="9" markerWidth="20" markerHeight="18" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M10 3V15M15 3V15"/></marker>
+    <marker id="m-many" viewBox="0 0 20 18" refX="20" refY="9" markerWidth="20" markerHeight="18" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M8 9L20 3M8 9L20 15M8 9H20"/></marker>
+    <marker id="m-zero-one" viewBox="0 0 20 18" refX="20" refY="9" markerWidth="20" markerHeight="18" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><circle class="hollow" cx="7" cy="9" r="4"/><path d="M15 3V15"/></marker>
+    <marker id="m-zero-many" viewBox="0 0 20 18" refX="20" refY="9" markerWidth="20" markerHeight="18" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><circle class="hollow" cx="5" cy="9" r="4"/><path d="M10 9L20 3M10 9L20 15M10 9H20"/></marker>
+    <marker id="m-one-many" viewBox="0 0 20 18" refX="20" refY="9" markerWidth="20" markerHeight="18" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M7 3V15M10 9L20 3M10 9L20 15M10 9H20"/></marker>
+  </defs>
+  <g id="world"></g>
+</svg>
+<script>
+const stage = document.getElementById("stage"), world = document.getElementById("world");
+let shown = "", bounds = null, moved = false, view = { x: 0, y: 0, k: 1 };
+
+// --- drawing
+function el(tag, attrs, text) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const k in attrs) if (attrs[k] !== undefined) e.setAttribute(k, attrs[k]);
+  if (text !== undefined) e.textContent = text;
+  return world.appendChild(e);
+}
+
+const ruler = document.createElement("canvas").getContext("2d");
+const textWidth = (t, bold) => { ruler.font = (bold ? "bold " : "") + "14px sans-serif"; return ruler.measureText(t).width; };
+const COLORS = { red: "#e5534b", orange: "#e8833a", yellow: "#d9a514", green: "#3fa45b", blue: "#4184e4", purple: "#986ee2", gray: "#888" };
+
+// A label may be split into compartments by lines holding only "---" (classes, tables).
+function measure(n) {
+  const shape = n.shape || "box";
+  const parts = String(n.label).split(/\n---(?:\n|$)/).map((p) => p.split("\n").filter((l) => l !== ""));
+  const lines = parts.flat();
+  const tw = Math.max(0, ...lines.map((l) => textWidth(l, parts.length > 1)));
+  const th = lines.length * 18 + (parts.length - 1) * 10;
+  let w = Math.max(parts.length > 1 ? 140 : 100, tw + 30), h = Math.max(40, th + 22);
+  if (shape === "diamond") { w = tw * 1.5 + 50; h = th * 1.6 + 40; }
+  if (shape === "ellipse") { w = tw * 1.3 + 40; h = th + 34; }
+  if (shape === "circle") w = h = Math.max(60, tw + 24, th + 24);
+  if (shape === "hexagon" || shape === "parallelogram") w += 30;
+  if (shape === "cylinder" || shape === "cloud") h += 20;
+  if (shape === "cloud") w += 40;
+  if (shape === "actor") { w = Math.max(50, tw + 10); h = 55 + th; }
+  if (shape === "start" || shape === "end") w = h = 24;
+  if (shape === "bar") { w = 90; h = 8; }
+  if (shape === "text") { w = tw + 8; h = th + 6; }
+  return { ...n, shape, parts, w: n.w || w, h: n.h || h };
+}
+
+function drawNode(b) {
+  const { x, y, w, h, shape } = b, cx = x + w / 2, cy = y + h / 2;
+  const tint = COLORS[b.color];
+  const style = tint ? `fill:${tint};fill-opacity:0.3;stroke:${tint}` : undefined;
+  const path = (d, cls = "shape") => el("path", { class: cls, d, style });
+  const oval = (rx, ry, cls = "shape") => el("ellipse", { class: cls, cx, cy, rx, ry, style });
+  const rect = (rx) => el("rect", { class: "shape", x, y, width: w, height: h, rx, style });
+  if (shape === "box") rect(3);
+  else if (shape === "round") rect(12);
+  else if (shape === "pill") rect(h / 2);
+  else if (shape === "ellipse" || shape === "circle") oval(w / 2, h / 2);
+  else if (shape === "diamond") path(`M${cx} ${y}L${x + w} ${cy}L${cx} ${y + h}L${x} ${cy}z`);
+  else if (shape === "hexagon") path(`M${x + 16} ${y}H${x + w - 16}L${x + w} ${cy}L${x + w - 16} ${y + h}H${x + 16}L${x} ${cy}z`);
+  else if (shape === "parallelogram") path(`M${x + 16} ${y}H${x + w}L${x + w - 16} ${y + h}H${x}z`);
+  else if (shape === "cylinder") path(`M${x} ${y + 8}a${w / 2} 8 0 0 1 ${w} 0v${h - 16}a${w / 2} 8 0 0 1 ${-w} 0zm0 0a${w / 2} 8 0 0 0 ${w} 0`);
+  else if (shape === "document") path(`M${x} ${y}H${x + w}V${y + h - 6}C${x + w * 0.7} ${y + h - 18} ${x + w * 0.3} ${y + h + 8} ${x} ${y + h - 4}z`);
+  else if (shape === "cloud") path(`M${x + w * 0.2} ${y + h * 0.8}C${x - w * 0.05} ${y + h * 0.8} ${x - w * 0.02} ${y + h * 0.3} ${x + w * 0.2} ${y + h * 0.3}C${x + w * 0.25} ${y - h * 0.05} ${x + w * 0.6} ${y - h * 0.05} ${x + w * 0.68} ${y + h * 0.22}C${x + w * 1.02} ${y + h * 0.15} ${x + w * 1.06} ${y + h * 0.8} ${x + w * 0.78} ${y + h * 0.8}C${x + w * 0.65} ${y + h * 1.05} ${x + w * 0.35} ${y + h * 1.05} ${x + w * 0.2} ${y + h * 0.8}z`);
+  else if (shape === "note") path(`M${x} ${y}H${x + w - 12}L${x + w} ${y + 12}V${y + h}H${x}zM${x + w - 12} ${y}v12h12`);
+  else if (shape === "folder") path(`M${x} ${y}H${x + w * 0.4}v10H${x + w}V${y + h}H${x}zM${x} ${y + 10}H${x + w * 0.4}`);
+  else if (shape === "actor") path(`M${cx - 8} ${y + 9}a8 8 0 1 0 16 0a8 8 0 1 0 -16 0M${cx} ${y + 17}v18M${cx - 14} ${y + 23}h28M${cx} ${y + 35}l-12 15M${cx} ${y + 35}l12 15`, "line");
+  else if (shape === "start") oval(12, 12, "solid");
+  else if (shape === "end") { oval(12, 12, "hollow"); oval(7, 7, "solid"); }
+  else if (shape === "bar") el("rect", { class: "solid", x, y, width: w, height: h });
+
+  if (shape === "start" || shape === "end" || shape === "bar") return;
+  const compartments = b.parts.length > 1;
+  const count = b.parts.flat().length;
+  let ty = compartments ? y + 8 : cy - (count * 18) / 2 + (shape === "folder" ? 5 : 0);
+  if (shape === "actor") ty = y + 52;
+  if (shape === "cylinder") ty += 5;
+  b.parts.forEach((part, p) => {
+    if (p) { el("path", { class: "line", d: `M${x} ${ty + 4}H${x + w}` }); ty += 10; }
+    for (const line of part) {
+      const left = compartments && p > 0;
+      el("text", { class: left ? "left" : compartments ? "bold" : undefined, x: left ? x + 10 : cx, y: ty + 14 }, line);
+      ty += 18;
+    }
+  });
+}
+
+// Where a line from the middle of a node toward `to` leaves the node's outline.
+function border(n, to) {
+  const cx = n.x + n.w / 2, cy = n.y + n.h / 2, dx = to.x - cx, dy = to.y - cy;
+  if (!dx && !dy) return { x: cx, y: cy };
+  const ax = Math.abs(dx) / (n.w / 2), ay = Math.abs(dy) / (n.h / 2);
+  const t = ["ellipse", "circle", "start", "end"].includes(n.shape) ? 1 / Math.hypot(ax, ay) : n.shape === "diamond" ? 1 / (ax + ay) : 1 / Math.max(ax, ay);
+  return { x: cx + dx * t, y: cy + dy * t };
+}
+
+function line(e, d) {
+  const head = e.head || "arrow";
+  el("path", {
+    class: ["line", e.dashed && "dashed", e.thick && "thick"].filter(Boolean).join(" "), d,
+    "marker-end": head === "none" ? undefined : `url(#m-${head})`,
+    "marker-start": !e.tail || e.tail === "none" ? undefined : `url(#m-${e.tail})`,
+  });
+}
+const label = (text, x, y) => text && el("text", { class: "edge-label", x, y: y + 4 }, text);
+const centre = (n) => ({ x: n.x + n.w / 2, y: n.y + n.h / 2 });
+
+function drawEdge(e, a, b, via, shift) {
+  if (a === b) { // self loop
+    const x = a.x + a.w, y = a.y + a.h / 2;
+    line(e, `M${x} ${y - 8}C${x + 45} ${y - 30} ${x + 45} ${y + 30} ${x} ${y + 8}`);
+    label(e.label, x + 40 + textWidth(e.label || "") / 2, y);
+    return;
+  }
+  const pts = [centre(a), ...via, centre(b)];
+  pts[0] = border(a, pts[1]);
+  pts[pts.length - 1] = border(b, pts[pts.length - 2]);
+  const from = pts[0], to = pts[pts.length - 1];
+  const len = Math.hypot(to.x - from.x, to.y - from.y) || 1;
+  const nx = -(to.y - from.y) / len, ny = (to.x - from.x) / len;
+  let d = `M${from.x} ${from.y}`, mid;
+  if (pts.length === 2) {
+    const c = { x: (from.x + to.x) / 2 + nx * shift * 2, y: (from.y + to.y) / 2 + ny * shift * 2 };
+    d += shift ? `Q${c.x} ${c.y} ${to.x} ${to.y}` : `L${to.x} ${to.y}`;
+    mid = { x: (from.x + 2 * c.x + to.x) / 4, y: (from.y + 2 * c.y + to.y) / 4 };
+  } else { // rounded corners through the gaps left for long arrows
+    for (let i = 1; i < pts.length - 1; i++) {
+      const p = pts[i], q = pts[i + 1], last = i === pts.length - 2;
+      d += `Q${p.x} ${p.y} ${last ? q.x : (p.x + q.x) / 2} ${last ? q.y : (p.y + q.y) / 2}`;
+    }
+    mid = pts[Math.floor(pts.length / 2)];
+    if (pts.length % 2 === 0) mid = { x: (mid.x + pts[pts.length / 2 - 1].x) / 2, y: (mid.y + pts[pts.length / 2 - 1].y) / 2 };
+  }
+  line(e, d);
+  label(e.label, mid.x, mid.y);
+  // Small labels beside each end, e.g. "1" and "0..*".
+  for (const [text, p, q] of [[e.fromLabel, from, pts[1]], [e.toLabel, to, pts[pts.length - 2]]]) {
+    const l = Math.hypot(q.x - p.x, q.y - p.y) || 1, ux = (q.x - p.x) / l, uy = (q.y - p.y) / l;
+    label(text, p.x + ux * 24 - uy * 14, p.y + uy * 24 + ux * 14);
+  }
+}
+
+// Participants across the top, one message per row going down.
+function drawSequence(nodes, edges, groups) {
+  const boxes = nodes.map(measure);
+  const top = Math.max(0, ...boxes.map((b) => b.h));
+  const index = new Map(boxes.map((b, i) => [b.id, i]));
+  const gap = boxes.map(() => 60);
+  for (const e of edges) {
+    const [i, j] = [index.get(e.from), index.get(e.to)].sort((p, q) => p - q);
+    const need = textWidth(e.label || "") + 30;
+    if (j - i <= 1 && i < boxes.length - 1) gap[i] = Math.max(gap[i], need - (boxes[i].w + boxes[i + 1].w) / 2);
+  }
+  let x = 0;
+  boxes.forEach((b, i) => { b.x = x; b.y = top - b.h; x += b.w + gap[i]; });
+  const rowY = [];
+  let y = top + 20;
+  edges.forEach((e, i) => {
+    y += 40 * groups.filter((g) => g.first === i).length + (e.from === e.to ? 20 : 0);
+    rowY.push((y += 20));
+    y += 20;
+  });
+  for (const b of boxes) el("path", { class: "line dashed", d: `M${b.x + b.w / 2} ${top}V${y + 10}` });
+  for (const g of groups) { // loop / alt / opt frames
+    const inside = edges.slice(g.first, g.last + 1);
+    if (!inside.length) continue;
+    const xs = inside.flatMap((e) => [e.from, e.to]).map((id) => centre(boxes[index.get(id)]).x);
+    const depth = groups.filter((o) => o !== g && o.first >= g.first && o.last <= g.last).length;
+    const x0 = Math.min(...xs) - 50 - depth * 8, y0 = rowY[g.first] - 46 - depth * 8;
+    el("rect", { class: "group", x: x0, y: y0, width: Math.max(...xs) - x0 + 50 + depth * 8, height: rowY[g.first + inside.length - 1] + 14 + depth * 6 - y0 });
+    el("text", { class: "left bold", x: x0 + 6, y: y0 + 16 }, g.label);
+  }
+  edges.forEach((e, i) => {
+    const a = centre(boxes[index.get(e.from)]).x, b = centre(boxes[index.get(e.to)]).x, at = rowY[i];
+    if (e.from === e.to) {
+      line(e, `M${a} ${at - 16}h36v18h-36`);
+      if (e.label) el("text", { class: "edge-label left", x: a + 44, y: at - 3 }, e.label);
+    } else {
+      line(e, `M${a} ${at}H${b}`);
+      label(e.label, (a + b) / 2, at - 14);
+    }
+  });
+  boxes.forEach(drawNode);
+}
+
+// Layered layout: rows by depth, order rows to cut crossings, then centre boxes over their neighbours.
+function drawGraph(nodes, edges, groups, sideways) {
+  const boxes = nodes.map(measure);
+  const byId = new Map(boxes.map((b) => [b.id, b]));
+  const free = boxes.length && boxes.every((b) => b.x !== undefined && b.y !== undefined);
+  const chains = new Map(); // edge -> points it passes through
+
+  if (!free) {
+    // Arrows that close a loop are flipped for layout, or a loop would flatten the diagram.
+    const seen = new Map(), back = new Set();
+    const visit = (id) => {
+      seen.set(id, 1);
+      for (const e of edges) if (e.from === id && e.to !== id)
+        if (seen.get(e.to) === 1) back.add(e); else if (!seen.has(e.to)) visit(e.to);
+      seen.set(id, 2);
+    };
+    for (const n of boxes) if (!seen.has(n.id)) visit(n.id);
+    // Parent-like ends (hollow triangle, diamond) go on top, so subclasses sit under their base class.
+    const flip = (e) => (["triangle", "diamond", "filled-diamond"].includes(e.head)) !== back.has(e);
+    const links = edges.filter((e) => e.from !== e.to).map((e) => ({ e, up: flip(e) ? e.to : e.from, down: flip(e) ? e.from : e.to }));
+
+    const level = new Map(boxes.map((b) => [b.id, 0]));
+    for (let pass = 1; pass < boxes.length; pass++)
+      for (const l of links) level.set(l.down, Math.min(boxes.length - 1, Math.max(level.get(l.down), level.get(l.up) + 1)));
+
+    const rows = [];
+    const add = (item, r) => { item.up = []; item.down = []; (rows[r] ||= []).push(item); return item; };
+    const groupOf = (id) => groups.findIndex((g) => g.nodes?.includes(id));
+    for (const b of boxes) {
+      add(b, level.get(b.id));
+      b.group = groupOf(b.id);
+      b.size = sideways ? b.h : b.w; b.depth = sideways ? b.w : b.h;
+    }
+    const join = (p, q) => { p.down.push(q); q.up.push(p); };
+    for (const { e, up, down } of links) {
+      let prev = byId.get(up);
+      const chain = [];
+      for (let r = level.get(up) + 1; r < level.get(down); r++) {
+        const dummy = add({ size: 10, depth: 0, group: prev.group }, r);
+        join(prev, dummy); chain.push((prev = dummy));
+      }
+      join(prev, byId.get(down));
+      chains.set(e, up === e.from ? chain : chain.reverse());
+    }
+    const filled = rows.filter(Boolean);
+
+    const mean = (list, f, other) => (list.length ? list.reduce((s, i) => s + f(i), 0) / list.length : other);
+    for (let sweep = 0; sweep < 6; sweep++) {
+      const down = sweep % 2 === 0;
+      for (const row of down ? filled : [...filled].reverse()) {
+        row.forEach((it, i) => (it.order ??= i));
+        const key = new Map(row.map((it) => [it, mean(down ? it.up : it.down, (n) => n.order, it.order)]));
+        const team = (it) => (it.group < 0 ? key.get(it) : mean(row.filter((o) => o.group === it.group), (o) => key.get(o), 0));
+        const rank = new Map(row.map((it) => [it, team(it)]));
+        row.sort((p, q) => rank.get(p) - rank.get(q) || p.group - q.group || key.get(p) - key.get(q));
+        row.forEach((it, i) => (it.order = i));
+      }
+    }
+
+    const space = (p, q) => (p.size + q.size) / 2 + (p.group !== q.group ? 60 : 30);
+    for (const row of filled) row.forEach((it, i) => (it.c = i ? row[i - 1].c + space(row[i - 1], it) : 0));
+    for (const row of filled) { const half = row[row.length - 1].c / 2; for (const it of row) it.c -= half; }
+    for (let sweep = 0; sweep < 10; sweep++) {
+      const down = sweep % 2 === 0;
+      for (const row of down ? filled : [...filled].reverse()) {
+        const want = row.map((it) => mean(down ? it.up : it.down, (n) => n.c, it.c));
+        const lo = [...want], hi = [...want];
+        for (let i = 1; i < row.length; i++) lo[i] = Math.max(lo[i], lo[i - 1] + space(row[i - 1], row[i]));
+        for (let i = row.length - 2; i >= 0; i--) hi[i] = Math.min(hi[i], hi[i + 1] - space(row[i], row[i + 1]));
+        row.forEach((it, i) => (it.c = (lo[i] + hi[i]) / 2));
+      }
+    }
+
+    let at = 0;
+    for (const row of filled) {
+      const depth = Math.max(...row.map((i) => i.depth));
+      const wide = Math.max(0, ...edges.map((e) => textWidth(e.label || "")));
+      for (const it of row) {
+        const mid = at + depth / 2;
+        const w = it.id === undefined ? 0 : it.w, h = it.id === undefined ? 0 : it.h;
+        it.x = (sideways ? mid : it.c) - w / 2; it.y = (sideways ? it.c : mid) - h / 2;
+        if (it.id === undefined) { it.w = 0; it.h = 0; }
+      }
+      at += depth + (sideways ? Math.max(70, wide + 40) : 70) + (groups.length ? 20 : 0);
+    }
+  }
+
+  // Push boxes that aren't in a group out of the area its frame will cover.
+  if (!free) for (const g of groups) {
+    const inside = boxes.filter((b) => g.nodes?.includes(b.id));
+    if (!inside.length) continue;
+    const c = sideways ? "y" : "x", s = sideways ? "h" : "w", a = sideways ? "x" : "y", d = sideways ? "w" : "h";
+    const lo = Math.min(...inside.map((b) => b[c])) - 40, hi = Math.max(...inside.map((b) => b[c] + b[s])) + 40;
+    const from = Math.min(...inside.map((b) => b[a])) - 40, to = Math.max(...inside.map((b) => b[a] + b[d])) + 40;
+    for (const b of boxes)
+      if (!inside.includes(b) && b[a] < to && b[a] + b[d] > from && b[c] < hi && b[c] + b[s] > lo)
+        b[c] = b[c] + b[s] / 2 < (lo + hi) / 2 ? lo - b[s] : hi;
+  }
+
+  // Frames around groups; a group holding another group's nodes is drawn larger.
+  [...groups].sort((p, q) => (q.nodes?.length || 0) - (p.nodes?.length || 0)).forEach((g) => {
+    const inside = (g.nodes || []).map((id) => byId.get(id)).filter(Boolean);
+    if (!inside.length) return;
+    const nested = groups.filter((o) => o !== g && o.nodes?.every((id) => g.nodes.includes(id))).length;
+    const pad = 14 + nested * 14;
+    const x0 = Math.min(...inside.map((b) => b.x)) - pad, y0 = Math.min(...inside.map((b) => b.y)) - pad - 16;
+    const x1 = Math.max(...inside.map((b) => b.x + b.w)) + pad, y1 = Math.max(...inside.map((b) => b.y + b.h)) + pad;
+    el("rect", { class: "group", x: x0, y: y0, width: x1 - x0, height: y1 - y0, rx: 8 });
+    el("text", { class: "left bold", x: x0 + 8, y: y0 + 16 }, g.label);
+  });
+
+  const pair = (e) => JSON.stringify([e.from, e.to].sort());
+  const count = new Map(), used = new Map();
+  for (const e of edges) count.set(pair(e), (count.get(pair(e)) || 0) + 1);
+  for (const e of edges) {
+    const k = pair(e), i = used.get(k) || 0;
+    used.set(k, i + 1);
+    const labels = edges.filter((o) => pair(o) === k).map((o) => textWidth(o.label || ""));
+    const spread = Math.max(36, (Math.max(...labels) + Math.min(...labels)) / 2 + 8);
+    const via = (chains.get(e) || []).map((d) => ({ x: d.x, y: d.y }));
+    // Arrows sharing both ends bow apart; the sign keeps opposite directions on opposite sides.
+    const shift = via.length ? 0 : (i - (count.get(k) - 1) / 2) * spread * (e.from < e.to ? 1 : -1);
+    drawEdge(e, byId.get(e.from), byId.get(e.to), via, shift);
+  }
+  boxes.forEach(drawNode);
+}
+
+function draw({ layout, nodes, edges, groups = [] }) {
+  const key = JSON.stringify([layout, nodes, edges, groups]);
+  if (key === shown) return;
+  shown = key;
+  world.textContent = "";
+  if (layout === "sequence") drawSequence(nodes, edges, groups);
+  else drawGraph(nodes, edges, groups, layout === "right");
+  const box = world.getBBox();
+  bounds = nodes.length ? { x: box.x, y: box.y, w: box.width, h: box.height } : null;
+  if (!moved) fit();
+}
+
+// --- looking around: drag to pan, scroll to zoom
+const apply = () => world.setAttribute("transform", `translate(${view.x} ${view.y}) scale(${view.k})`);
+
+function fit() {
+  const W = stage.clientWidth, H = stage.clientHeight, b = bounds;
+  const k = b ? Math.min(1.5, (W - 40) / b.w, (H - 40) / b.h) : 1;
+  view = b ? { k, x: W / 2 - (b.x + b.w / 2) * k, y: H / 2 - (b.y + b.h / 2) * k } : { k, x: W / 2, y: H / 2 };
+  apply();
+}
+
+stage.addEventListener("pointerdown", (e) => stage.setPointerCapture(e.pointerId));
+stage.addEventListener("pointermove", (e) => {
+  if (!stage.hasPointerCapture(e.pointerId)) return;
+  view.x += e.movementX; view.y += e.movementY; moved = true; apply();
+});
+stage.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const k = Math.min(4, Math.max(0.1, view.k * Math.exp(-e.deltaY * 0.002)));
+  const box = stage.getBoundingClientRect(), px = e.clientX - box.left, py = e.clientY - box.top;
+  view = { k, x: px - ((px - view.x) * k) / view.k, y: py - ((py - view.y) * k) / view.k };
+  moved = true; apply();
+}, { passive: false });
+addEventListener("resize", () => { if (!moved) fit(); });
+
+// --- development only: send the server a picture of the whole diagram
+let sent = "";
+async function snapshot(rev) {
+  if (!rev || rev === sent || !bounds) return;
+  sent = rev;
+  const w = bounds.w + 40, h = bounds.h + 40, k = Math.min(2, 1600 / Math.max(w, h));
+  const copy = stage.cloneNode(true);
+  const live = stage.querySelectorAll("*");
+  // A picture can't see the page's stylesheet, so write each element's style onto the copy.
+  copy.querySelectorAll("*").forEach((e, i) => {
+    const css = getComputedStyle(live[i]);
+    for (const p of ["fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "paint-order", "text-anchor", "font-family", "font-size", "font-weight"])
+      e.style.setProperty(p, css.getPropertyValue(p));
+  });
+  copy.querySelector("#world").removeAttribute("transform");
+  copy.setAttribute("viewBox", `${bounds.x - 20} ${bounds.y - 20} ${w} ${h}`);
+  copy.setAttribute("width", w * k);
+  copy.setAttribute("height", h * k);
+  const img = new Image();
+  img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(new XMLSerializer().serializeToString(copy));
+  await img.decode();
+  const canvas = Object.assign(document.createElement("canvas"), { width: img.width, height: img.height });
+  const pen = canvas.getContext("2d");
+  pen.fillStyle = getComputedStyle(document.body).backgroundColor;
+  pen.fillRect(0, 0, canvas.width, canvas.height);
+  pen.drawImage(img, 0, 0);
+  await request("tools/call", { name: "save_snapshot", arguments: { rev, png: canvas.toDataURL("image/png").split(",")[1] } });
+}
+
+// --- talking to the host (MCP Apps)
+let nextId = 1;
+const waiting = new Map();
+const post = (msg) => parent.postMessage({ jsonrpc: "2.0", ...msg }, "*");
+const request = (method, params) => new Promise((resolve) => { waiting.set(nextId, resolve); post({ id: nextId++, method, params }); });
+const theme = (ctx) => { if (ctx?.theme) document.documentElement.classList.toggle("dark", ctx.theme === "dark"); };
+const take = (result) => {
+  const diagram = result?.structuredContent;
+  if (result?.isError || !diagram) return;
+  draw(diagram);
+  snapshot(diagram.snapshot).catch((err) => console.error(err));
+};
+
+addEventListener("message", ({ source, data }) => {
+  if (source !== parent || data?.jsonrpc !== "2.0") return;
+  if (!data.method) { waiting.get(data.id)?.(data.result); waiting.delete(data.id); return; }
+  if (data.method === "ui/notifications/host-context-changed") theme(data.params);
+  if (data.id !== undefined) post({ id: data.id, result: {} }); // ping, teardown
+});
+
+(async () => {
+  const init = await request("ui/initialize", { appInfo: { name: "napkin", version: "0.2.0" }, appCapabilities: {}, protocolVersion: "2026-01-26" });
+  theme(init?.hostContext);
+  post({ method: "ui/notifications/initialized", params: {} });
+  post({ method: "ui/notifications/size-changed", params: { height: 420 } });
+  // Ask for the saved diagram every second, so every open view shows the newest one.
+  for (;;) {
+    take(await request("tools/call", { name: "get_diagram", arguments: {} }));
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+})();
+</script>
